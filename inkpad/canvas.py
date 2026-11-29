@@ -217,6 +217,9 @@ class Canvas(Gtk.Widget, Gtk.Scrollable):
         self._tg = None                # running touch pan/zoom
         self._fling = 0
         self.palm_ms = 80              # touches this soon after a pen event are the resting hand
+        self._uncertain = {}
+        self._contact_guard = None
+        self._focus_guard_until = 0
         self._pen_seen = -10 ** 9
 
         super().__init__(focusable=True, hexpand=True, vexpand=True, overflow=Gtk.Overflow.HIDDEN)
@@ -819,7 +822,10 @@ class Canvas(Gtk.Widget, Gtk.Scrollable):
             done, point = native.compute_point(self, Graphene.Point().init(x - nx, y - ny))
             if done:
                 x, y = point.x, point.y
-        self._touch(name, event.get_event_sequence(), x, y)
+        seq = event.get_event_sequence()
+        broad = bool(name == 'begin' and self._contact_guard and native and
+                     self._contact_guard(event, seq, native.get_surface(), self._dev))
+        self._touch(name, seq, x, y, broad)
         return True
 
     def _raw_pen_event(self, kind, event):
@@ -1007,6 +1013,8 @@ class Canvas(Gtk.Widget, Gtk.Scrollable):
     def _palm(self):
         """The pen is at the screen: whatever touches it now is the hand, so undo what it did."""
         self._stop_fling()
+        self._rejected.update(self._uncertain)
+        self._uncertain.clear()
         if not self._touches:
             return
         self._rejected.update(self._touches)
@@ -1034,20 +1042,43 @@ class Canvas(Gtk.Widget, Gtk.Scrollable):
             self._configure_adj(h, v)
             self._zoom_changed()
 
-    def _touch(self, kind, seq, x, y):
+    def window_focus_changed(self, active):
+        # The pen may have been used in another window. A touch arriving with
+        # activation must not immediately reposition the page.
+        self._focus_guard_until = GLib.get_monotonic_time() + 200_000 if active else float('inf')
+        if not active:
+            self._palm()
+
+    def _touch(self, kind, seq, x, y, broad=False):
         if kind == 'begin':
             if self._pen_active():
                 self._rejected.add(seq)
                 self.log('touch ignored: the pen is at work')
                 return
             self.log('touch begins, %d on the screen' % (len(self._touches) + 1))
+            if self._focus_guard_until == float('inf'):
+                self._rejected.add(seq)
+                return
+            if broad:
+                # Quarantine this sequence before adding it to a pan or pinch.
+                self._uncertain[seq] = (GLib.get_monotonic_time() + 200_000, x, y)
+                return
             self._touches[seq] = (x, y)
             self._touch_reset(x, y)
+            if self._tg and self._focus_guard_until > GLib.get_monotonic_time():
+                self._tg['guard_until'] = self._focus_guard_until
         elif kind == 'update':
+            wait = self._uncertain.get(seq)
+            if wait:
+                if GLib.get_monotonic_time() < wait[0]:
+                    return
+                del self._uncertain[seq]
+                self._touch('begin', seq, wait[1], wait[2])
             if seq in self._touches:
                 self._touches[seq] = (x, y)
                 self._touch_update()
         else:
+            self._uncertain.pop(seq, None)
             self._rejected.discard(seq)
             if self._touches.pop(seq, None) is not None:
                 self._touch_reset(x, y, kind == 'end')
@@ -1176,6 +1207,8 @@ class Canvas(Gtk.Widget, Gtk.Scrollable):
             return
         if g['draw']:
             self._move(cx, cy, 0.5)
+            return
+        if GLib.get_monotonic_time() < g.get('guard_until', 0):
             return
         if not g['moved']:
             # A small dead zone, so that a brush of the hand does not move the page.

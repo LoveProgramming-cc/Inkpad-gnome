@@ -3,6 +3,7 @@
 Units are PDF points. Every item draws itself onto a cairo context, so the
 screen cache, thumbnails, PNG export and vector PDF export share one code path.
 """
+from copy import copy
 import base64
 import hashlib
 import io
@@ -10,6 +11,7 @@ import json
 import math
 import os
 import struct
+import tempfile
 import threading
 import time
 import uuid
@@ -123,7 +125,7 @@ class Stroke:
             self.__dict__.pop('_frozen', None)
         object.__setattr__(self, name, value)
 
-    def save_view(self):
+    def save_view(self, packed=None):
         # The editor finalises in-place point edits with update_bbox(). Attribute
         # changes (including tape state and IDs) invalidate this detached copy.
         if self._frozen is None:
@@ -132,6 +134,12 @@ class Stroke:
             frozen.__dict__ = vars(self).copy()
             frozen.pts = tuple(self.pts)
             frozen.color = tuple(self.color)
+            # All caches on a detached stroke are populated by its owner before
+            # publishing it. Thumbnail and persistence workers only read it.
+            frozen._packed = packed if packed is not None else pack_points(frozen.pts)
+            data = frozen.to_json(None)
+            data['id'] = frozen.id
+            frozen._save_json = json.dumps(data, separators=(',', ':'))
             self.__dict__['_frozen'] = frozen
         return self._frozen
 
@@ -357,7 +365,13 @@ class _Box:
         return False
 
 
-_measure_cr = cairo.Context(cairo.ImageSurface(cairo.FORMAT_ARGB32, 1, 1))
+_text_context = threading.local()
+
+
+def measure_context():
+    if not hasattr(_text_context, 'cr'):
+        _text_context.cr = cairo.Context(cairo.ImageSurface(cairo.FORMAT_ARGB32, 1, 1))
+    return _text_context.cr
 
 
 class Text(_Box):
@@ -369,7 +383,7 @@ class Text(_Box):
         self.update_bbox()
 
     def update_bbox(self):
-        w, h = ptext.measure(_measure_cr, self.text, self.size, self.wrap)
+        w, h = ptext.measure(measure_context(), self.text, self.size, self.wrap)
         pad = self.size * 0.7 if self.bg else 2
         if self.bg and self.wrap:
             w = max(w, self.wrap)   # a note keeps its width however little is written on it
@@ -480,6 +494,7 @@ class Page:
         self.color = tuple(color)
         self.id = new_id()
         self.rev = 0          # counts changes to the items, so an unchanged page is not serialised again
+        self._gone_json = None
         self.gone = set()     # ids of items removed from this page, kept so that a sync can tell
         self._blob = None     # (rev, serialised items)
         self.board = board    # a whiteboard: one very large page, shown and exported cropped to its content
@@ -491,6 +506,14 @@ class Page:
         self.items = []
         self.mt = 0.0         # when the settings above were last changed, for merging two versions
         self._sign = None     # ...and what they were when that was last looked at
+
+    def gone_json(self):
+        # Keep an immutable key as callers may replace or mutate the set at merge.
+        cached = self._gone_json
+        if cached is None or cached[0] != self.gone:
+            gone = frozenset(self.gone)
+            cached = self._gone_json = (gone, json.dumps(sorted(gone)[-GONE_LIMIT:], separators=(',', ':')))
+        return cached[1]
 
     def template(self):
         return {'w': self.w, 'h': self.h, 'paper': self.paper, 'color': self.color}
@@ -1018,6 +1041,7 @@ class Document:
         self.redo_stack = []
         self.listeners = []
         self._cover = None
+        self._cover_key = None
         self.id = uuid.uuid4().hex  # stable across renames and moves; what sync tracks
         self.gone_pages = set()     # ids of pages removed from the document
         self.cover_spec = None      # (style, colour) of a designed cover; None shows the first page
@@ -1031,7 +1055,8 @@ class Document:
 
     def emit(self, *event):
         kind = event[0]
-        if kind == 'pages' or (kind in ('added', 'dirty') and self.pages and event[1] is self.pages[0]):
+        if self.cover_spec is None and (kind == 'pages' or
+                (kind in ('added', 'dirty') and self.pages and event[1] is self.pages[0])):
             self._cover = None
         for fn in list(self.listeners):
             fn(*event)
@@ -1168,7 +1193,19 @@ class Document:
         self._cover = None
         self.touch()
 
+    def cover_key(self):
+        if self.cover_spec is not None:
+            style, color = self.cover_spec
+            return ('design', style, tuple(color), self.display_name())
+        first = self.pages[0]
+        return (first.id, first.rev, first.w, first.h, first.paper, tuple(first.color),
+                first.board, first.pdf, first.pdf_page, first.rot)
+
     def cover(self):
+        key = self.cover_key()
+        if self._cover_key != key:
+            self._cover = None
+            self._cover_key = key
         if self._cover is None and self.cover_spec is not None:
             self._cover = render_cover(self.cover_spec, self.display_name())
         if self._cover is None:
@@ -1240,20 +1277,16 @@ class Document:
             pages.append(d)
             has_image = any(it.kind == 'i' for it in page.items)
             if page._blob is None or page._blob[0] != page.rev or has_image:
-                items = []
+                fragments = []
                 for it in page.items:
-                    data = it.to_json(ctx)
-                    data['id'] = item_id(it)
-                    items.append(data)
-                # Tombstones are only needed until every device has seen the removal; cap them.
-                gone = sorted(page.gone)[-GONE_LIMIT:]
-                if page.board and len(items) >= 512:
-                    # Encode in bounded batches so input can run between encoder calls.
-                    chunks = [json.dumps(items[i:i+128], separators=(',', ':'))[1:-1]
-                              for i in range(0, len(items), 128)]
-                    blob = '{"items":[' + ','.join(chunks) + '],"gone":' + json.dumps(gone, separators=(',', ':')) + '}'
-                else:
-                    blob = json.dumps({'items': items, 'gone': gone}, separators=(',', ':'))
+                    if it.kind == 's':
+                        view = it if hasattr(it, '_save_json') else it.save_view()
+                        fragments.append(view._save_json)
+                    else:
+                        data = it.to_json(ctx)  # image indices belong to this archive
+                        data['id'] = item_id(it)
+                        fragments.append(json.dumps(data, separators=(',', ':')))
+                blob = '{"items":[' + ','.join(fragments) + '],"gone":' + page.gone_json() + '}'
                 page._blob = (page.rev, blob)
             blobs[page.id] = page._blob[1]
         meta = {'format': 'inkpad', 'version': 3, 'pages': pages, 'id': self.id,
@@ -1278,7 +1311,12 @@ class Document:
     @staticmethod
     def _write(path, snap):
         tmp = path + '.tmp'
-        with zipfile.ZipFile(tmp, 'w', zipfile.ZIP_DEFLATED) as z:
+        Document._archive(tmp, snap)
+        os.replace(tmp, path)
+
+    @staticmethod
+    def _archive(target, snap):
+        with zipfile.ZipFile(target, 'w', zipfile.ZIP_DEFLATED) as z:
             z.writestr('document.json', snap['json'])
             for page_id, blob in snap['pages'].items():
                 z.writestr('pages/%s.json' % page_id, blob)
@@ -1288,11 +1326,65 @@ class Document:
                 z.writestr(zipfile.ZipInfo('pdf/%d.pdf' % i), data)  # stored: PDFs are already compressed
             for i, data in enumerate(snap['images']):
                 z.writestr(zipfile.ZipInfo('img/%d.png' % i), data)
-        os.replace(tmp, path)
+
+    @staticmethod
+    def write_autosave(path, snap, expect):
+        # Compress once. Lock only the signature check and atomic replacement;
+        # save_now or sync may legitimately win between two retries.
+        with tempfile.NamedTemporaryFile(dir=os.path.dirname(os.path.abspath(path)),
+                                         suffix='.tmp', delete=False) as stream:
+            tmp = stream.name
+        try:
+            Document._archive(tmp, snap)
+            for attempt in range(5):
+                with file_lock:
+                    if file_sign(path) != expect:
+                        raise Changed(path)
+                    try:
+                        os.replace(tmp, path)
+                        return file_sign(path)
+                    except OSError as exc:
+                        if getattr(exc, 'winerror', None) not in (5, 32, 33) or attempt == 4:
+                            raise
+                time.sleep(0.04 * 2 ** attempt)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
 
     def stale(self):
         """Whether the file was written by something else (a sync) since this document read it."""
         return self.path is not None and self.sign is not None and file_sign(self.path) not in (None, self.sign)
+
+    def merge_view(self):
+        """Give the merge worker private page lists, metadata and undo state.
+        Merge compares item IDs only. Item geometry and render caches stay on
+        the editor thread. Install the result only against the captured revision.
+        """
+        self.stamp()
+        draft = copy(self)
+        draft.listeners, draft.undo_stack, draft.redo_stack = [], [], []
+        draft.gone_pages = self.gone_pages.copy()
+        draft.pages = []
+        for live in self.pages:
+            page = copy(live)
+            page.gone = live.gone.copy()
+            page.items = live.items.copy()
+            for item in page.items:
+                item_id(item)
+            draft.pages.append(page)
+        return draft
+
+    def accept_merge(self, draft):
+        if self.rev != draft.rev:
+            self.pages, self.gone_pages = draft.pages, draft.gone_pages
+            self._order, self.order_mt = draft._order, draft.order_mt
+            self.rev = draft.rev
+            self.undo_stack.clear()
+            self.redo_stack.clear()
+            self.emit('pages')
+            for page in self.pages:
+                self.emit('dirty', page, None)
+        self.emit('state')
 
     def absorb(self):
         """Take in what something else wrote to the file, keeping what was done here since."""
@@ -1373,7 +1465,7 @@ class Document:
                 item = _KINDS[data['k']].from_json(data, ctx)
                 item.id = data.get('id') or _digest('%s/%d/%s' % (page.id, k, json.dumps(data, sort_keys=True)))
                 if page.board and len(content['items']) >= 512 and item.kind == 's':
-                    item.save_view()._packed = data.get('q')
+                    item.save_view(data.get('q'))
                 page.items.append(item)
             page.gone = set(content.get('gone', []))
             page.mt, page._sign = d.get('mt', 0.0), _page_sign(page)

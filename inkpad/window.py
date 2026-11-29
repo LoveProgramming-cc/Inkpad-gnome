@@ -17,7 +17,7 @@ from .icons import Icon, TextureView
 from .minimap import Minimap
 from .library import LibraryView, Store, fitted, menu_popover
 from .board_performance import save_job
-from .model import Changed, Document, Image, Page, Stroke, export_pdf, export_png, find_text, notebook_id, page_surface
+from .model import Changed, Document, Image, Page, Stroke, export_pdf, export_png, find_text, notebook_id, page_surface, file_sign, merge
 from .prefs import PrefsDialog, apply_theme
 from .render import texture_from_surface
 from .sidebar import Sidebar
@@ -87,9 +87,12 @@ class Window(Adw.ApplicationWindow):
         self.tool = self._prev_tool = 'pen'
         self._save_timer = 0
         self._save_thread = None
+        self._open_token = None
+        self._incoming = None
         self._loading = False
 
         self.canvas = Canvas()
+        self.connect('notify::is-active', lambda *_: self.canvas.window_focus_changed(self.is_active()))
         self.canvas.connect('view-changed', lambda *_: self._update_status())
         self.canvas.on_erase_done = self._erase_done
         # After scribbling something out, how much went, with Undo (Preferences: "Show Undo after scribbling out").
@@ -179,6 +182,7 @@ class Window(Adw.ApplicationWindow):
         return False
 
     def change_language(self, value):
+        self._open_token = self._incoming = None
         """Switch the interface language now, by rebuilding the window in place."""
         self.canvas._cancel()
         self.save_now()
@@ -1397,16 +1401,18 @@ class Window(Adw.ApplicationWindow):
         self._relocate(doc)
         if not self._absorb(doc):
             return False
+        cover_key = doc.cover_key()
         snapshot, path, sign, revision = save_job(doc), doc.path, doc.sign, doc.rev
 
         def work():
             try:
-                result, error = Document.write_snapshot(path, snapshot(), sign), None
+                snap = snapshot()
+                result, error = Document.write_autosave(path, snap, sign), None
             except Exception as exc:
                 result, error = None, exc
-            GLib.idle_add(done, result, error)
+            GLib.idle_add(done, result, error, snap['cover'] if error is None else None)
 
-        def done(result, error):
+        def done(result, error, cover):
             latest = self._save_thread is thread   # not so when save_now() has written since
             if latest:
                 self._save_thread = None
@@ -1420,6 +1426,8 @@ class Window(Adw.ApplicationWindow):
             else:
                 if latest and doc.path == path:
                     doc.sign = result
+                    if doc.cover_key() == cover_key:
+                        doc._cover_key, doc._cover = cover_key, cover
                 if doc.saved_rev < revision:
                     doc.saved_rev = revision
             return False
@@ -1434,23 +1442,79 @@ class Window(Adw.ApplicationWindow):
         the file could not be read."""
         if doc is None or not doc.stale():
             return True
-        try:
-            if doc.modified or doc is not self.doc:
-                doc.absorb()
-                if doc is self.doc:
-                    self._update_status()
-                return True
-            fresh = Document.load(doc.path)
-        except Exception as exc:
-            self.toast(tr('无法打开笔记本') + ': %s' % exc)
+        path = doc.path
+        if self._incoming == (doc, path):
             return False
-        tab = self._current_tab()
-        view = self.canvas.view_state()
-        if tab is not None:
-            tab['doc'] = fresh
-        self.set_document(fresh)
-        self.canvas.restore_view(view)
-        return True
+        self._incoming = (doc, path)
+
+        def current():
+            return (self._incoming == (doc, path) and self.doc is doc
+                    and doc.path == path and self.in_editor())
+
+        def painted_or_saving():
+            return self.canvas._op is not None or self._save_thread is not None
+
+        def received(fresh, error):
+            if not current():
+                if self._incoming == (doc, path):
+                    self._incoming = None
+                return False
+            if painted_or_saving():
+                GLib.timeout_add(50, received, fresh, error)
+                return False
+            if error is None and fresh.sign == file_sign(path) and doc.stale() and doc.modified:
+                revision = doc.rev
+                draft = doc.merge_view()
+                def merged(result, exc):
+                    if not current():
+                        return False
+                    if painted_or_saving():
+                        GLib.timeout_add(50, merged, result, exc)
+                        return False
+                    if doc.rev != revision:
+                        return received(fresh, None)
+                    self._incoming = None
+                    if exc is not None:
+                        self.toast(tr('无法打开笔记本') + ': %s' % exc)
+                    elif fresh.sign != file_sign(path):
+                        self._absorb(doc)
+                    elif doc.stale():
+                        doc.sign = fresh.sign
+                        doc.accept_merge(draft)
+                        self._schedule_save()
+                    return False
+                self._background(lambda: merge(draft, fresh), merged)
+                return False
+            self._incoming = None
+            if error is not None:
+                self.toast(tr('无法打开笔记本') + ': %s' % error)
+            elif fresh.sign != file_sign(path):
+                self._absorb(doc)
+            elif doc.stale():
+                tab = self._current_tab()
+                view = self.canvas.view_state()
+                if tab is not None:
+                    tab['doc'] = fresh
+                self.set_document(fresh)
+                self.canvas.restore_view(view)
+            return False
+
+        self._read_document(path, received)
+        return False
+
+    def _read_document(self, path, done):
+        self._background(lambda: Document.load(path), done)
+
+    @staticmethod
+    def _background(operation, done):
+        def read():
+            try:
+                fresh = operation()
+            except Exception as exc:
+                GLib.idle_add(done, None, exc)
+            else:
+                GLib.idle_add(done, fresh, None)
+        threading.Thread(target=read, daemon=True, name='inkpad-load').start()
 
     def _relocate(self, doc):
         """Find the open notebook again after a sync renamed or moved its file, as another
@@ -1565,9 +1629,11 @@ class Window(Adw.ApplicationWindow):
         self._watched = [0, None]
 
     def _close_request(self, *_):
+        self._open_token = self._incoming = None
         self.canvas._cancel()
         self._remember_view()
-        self.save_now()
+        if not self.save_now():
+            return True
         settings.save(self.st)
         return False
 
@@ -1599,9 +1665,11 @@ class Window(Adw.ApplicationWindow):
                 del views[old]
 
     def go_home(self):
+        self._open_token = self._incoming = None
         self.canvas._cancel()
         self._remember_view()
-        self.save_now()
+        if not self.save_now():
+            return
         self.tabs = []   # closed: it may sync, and opening it again reads it afresh
         self._fill_tabs()
         self.library.refresh()
@@ -1815,17 +1883,27 @@ class Window(Adw.ApplicationWindow):
     def open_notebook(self, path):
         """Show a notebook in its tab, opening one for it if it is not open yet."""
         self._prune_tabs()
+        token = self._open_token = object()
         tab = next((t for t in self.tabs if t['doc'].path == path), None)
-        if tab is None:
-            try:
-                doc = Document.load(path)
-            except Exception as exc:
-                self._error(tr('无法打开笔记本'), exc)
-                return
-            tab = {'doc': doc, 'view': None}
-        # One notebook is open at a time: the one before is saved and let go of.
+        if tab is not None:
+            self._open_tab(tab)
+            return
+
+        def received(doc, error):
+            if self._open_token is token and self.get_application() is not None:
+                if error is not None:
+                    self._error(tr('无法打开笔记本'), error)
+                else:
+                    self._open_tab({'doc': doc, 'view': None})
+            return False
+        self._read_document(path, received)
+
+    def _open_tab(self, tab):
+        self._open_token = self._incoming = None
+        path = tab['doc'].path
         self._remember_view()
-        self.save_now()
+        if not self.save_now():
+            return
         self.tabs = [tab]
         self._show_tab(tab)
         memo = self.st.get('views', {}).get(tab['doc'].id)

@@ -72,7 +72,13 @@ def large_board(page):
 def frozen_page(page):
     """Snapshot page membership and mutable fields before a worker reads them."""
     result = copy(page)
-    result.gone = page.gone.copy()
+    if page._gone_json is not None and page._gone_json[0] == page.gone:
+        result.gone = page._gone_json[0]
+    else:
+        result.gone = frozenset(page.gone)
+        # Order once when the set changes; subsequent captures reuse the tuple.
+        result.gone_json()
+        page._gone_json = result._gone_json
     result.items = []
     for item in page.items:
         if item.kind == 's':
@@ -94,7 +100,7 @@ def frozen_page(page):
 
 def save_job(doc):
     """Capture one revision on the GTK thread. Return a callable for the save thread."""
-    if any(p.pdf is not None for p in doc.pages) or not any(map(large_board, doc.pages)):
+    if not any(map(large_board, doc.pages)):
         snapshot = doc.snapshot()
         return lambda: snapshot
     doc.stamp()
