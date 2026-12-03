@@ -802,9 +802,6 @@ def render_page(cr, page, printing=False, paper=True, ink=True):
         it.draw(cr)
 
 
-GONE_LIMIT = 20000
-
-
 # Held while a notebook file is compared with what is expected to be there and then replaced:
 # by an editor saving it, and by a sync putting another device's version in its place. Without
 # it either of the two could write over what the other had only just written.
@@ -818,6 +815,29 @@ def file_sign(path):
     except OSError:
         return None
     return (st.st_mtime_ns, st.st_size)
+
+
+class IncompleteErasures(Exception):
+    """An older writer kept only the lexicographically largest deletion IDs."""
+
+
+def ambiguous_erasures(local, remote):
+    """Whether adding local-only items could reverse an erase by a capped writer."""
+    def missing(ids, present, gone):
+        if len(gone) != 20000:
+            return False
+        cutoff = min(gone)
+        return any(key < cutoff and key not in present for key in ids)
+
+    pages = {p.id: p for p in remote.pages}
+    if missing((p.id for p in local.pages), pages, remote.gone_pages):
+        return True
+    for page in local.pages:
+        other = pages.get(page.id)
+        if other is not None and len(other.gone) == 20000:
+            if missing((item_id(i) for i in page.items), {item_id(i) for i in other.items}, other.gone):
+                return True
+    return False
 
 
 class Changed(Exception):
@@ -1246,7 +1266,7 @@ class Document:
                     data['id'] = item_id(it)
                     items.append(data)
                 # Tombstones are only needed until every device has seen the removal; cap them.
-                gone = sorted(page.gone)[-GONE_LIMIT:]
+                gone = sorted(page.gone)
                 if page.board and len(items) >= 512:
                     # Encode in bounded batches so input can run between encoder calls.
                     chunks = [json.dumps(items[i:i+128], separators=(',', ':'))[1:-1]
@@ -1257,7 +1277,7 @@ class Document:
                 page._blob = (page.rev, blob)
             blobs[page.id] = page._blob[1]
         meta = {'format': 'inkpad', 'version': 3, 'pages': pages, 'id': self.id,
-                'gone': sorted(self.gone_pages)[-GONE_LIMIT:]}
+                'gone': sorted(self.gone_pages)}
         if self.order_mt:
             meta['order_mt'] = self.order_mt
         if self.cover_spec is not None:
@@ -1298,6 +1318,8 @@ class Document:
         """Take in what something else wrote to the file, keeping what was done here since."""
         with file_lock:
             other = Document.load(self.path)
+            if ambiguous_erasures(self, other):
+                raise IncompleteErasures(tr('删除记录不完整；保留了本机修改，请另存副本。'))
             self.sign = other.sign
         if any(merge(self, other)):
             self.emit('pages')
@@ -1311,6 +1333,8 @@ class Document:
             if target == self.path and self.stale():
                 try:
                     self.absorb()   # never write over what a sync brought: fold it in first
+                except IncompleteErasures:
+                    raise
                 except Exception:
                     pass            # unreadable; this document is the better of the two
             snap = self.snapshot()
