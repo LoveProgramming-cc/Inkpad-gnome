@@ -46,7 +46,7 @@ from gi.repository import GLib
 
 from .i18n import tr
 from . import settings
-from .model import Document, file_lock, merge, notebook_id, set_notebook_id
+from .model import Document, IncompleteErasures, ambiguous_erasures, file_lock, merge, notebook_id, set_notebook_id
 
 SCOPE = 'https://www.googleapis.com/auth/drive.file'
 CONFIG = settings.CONFIG_DIR   # follows INKPAD_HOME, so an isolated run has no credentials
@@ -587,6 +587,25 @@ def _fetcher(drive, root_id, names):
     return fetch
 
 
+def _keep_before_erasure(root, path):
+    """Keep a byte-exact, unscanned recovery copy before accepting an ambiguous remote erase."""
+    folder = os.path.join(root, '.sync-recovery')
+    os.makedirs(folder, exist_ok=True)
+    tmp = os.path.join(folder, uuid.uuid4().hex + '.tmp')
+    try:
+        shutil.copyfile(path, tmp)
+        with open(tmp, 'rb') as stream:
+            digest = hashlib.sha256()
+            for block in iter(lambda: stream.read(1 << 20), b''):
+                digest.update(block)
+        target = os.path.join(folder, digest.hexdigest() + EXT)
+        if not os.path.isfile(target):
+            os.replace(tmp, target)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
 def _unique(path):
     base, ext = os.path.splitext(path)
     n = 2
@@ -929,11 +948,27 @@ def _sync(root, drive, skip, progress, only, thorough):
                     return
                 try:
                     here_doc, their_doc = Document.load(path), Document.load(theirs)
+                    if here_doc.id == their_doc.id and ambiguous_erasures(here_doc, their_doc):
+                        if not untouched:
+                            raise IncompleteErasures(name)
+                        # Local content matches the last sync. Preserve the entire old version
+                        # outside the synced tree before accepting the tablet's visible page.
+                        try:
+                            _keep_before_erasure(root, path)
+                            os.replace(theirs, path)
+                        except OSError as exc:
+                            raise IncompleteErasures(name) from exc
+                        final_stat = _stat(path)
+                        agreed[nid] = ('written ' + final_stat, final_stat)
+                        summary['down'] += 1
+                        return
                     if untouched:
                         # The cloud's version ought to be a later one of what this device sent.
                         # If another device wrote over that without having seen it, it is not;
                         # then what was written here is put back into it.
-                        if not any(merge(their_doc, here_doc)):
+                        rev = their_doc.rev
+                        merge(their_doc, here_doc)
+                        if rev == their_doc.rev:
                             agreed[nid] = ('written ' + _stat(theirs), _stat(theirs))
                             os.replace(theirs, path)
                             summary['down'] += 1
@@ -945,6 +980,8 @@ def _sync(root, drive, skip, progress, only, thorough):
                         here_doc.save(path)
                     os.remove(theirs)
                     summary['merged'] += 1
+                except IncompleteErasures:
+                    raise
                 except Exception:
                     # Only if merging is not possible is the remote version kept as a notebook
                     # of its own.
@@ -959,6 +996,7 @@ def _sync(root, drive, skip, progress, only, thorough):
     ids = sorted(set(local) | set(items) | set(known)) if only is None else sorted(local)
     steps = len(ids) + 2
     moved = 0
+    ambiguous = []
     unmended = []   # notebooks here that lack their PDFs and could not be given them back
     for n, nid in enumerate(ids):
         here, entry, before = local.get(nid), items.get(nid), known.get(nid)
@@ -1037,7 +1075,11 @@ def _sync(root, drive, skip, progress, only, thorough):
                     continue
                 push(nid, entry)  # edited, or brought back, after the deletion: that wins
             else:
-                settle(nid, entry, before)
+                try:
+                    settle(nid, entry, before)
+                except IncompleteErasures:
+                    ambiguous.append(name)
+                    continue
             # Name, folder and trash state travel separately from the content.
             where, there = (here[1], here[2]), (entry.get('path'), bool(entry.get('trashed')))
             if where != there:
@@ -1073,6 +1115,8 @@ def _sync(root, drive, skip, progress, only, thorough):
         publish()
         _save(state_path, state)
         report(1.0, '')
+        if ambiguous:
+            raise DriveError(tr('“%s”的删除记录不完整，已暂停此文稿同步并保留两端版本。') % ambiguous[0])
         return summary
     report((steps - 1) / steps, tr('正在更新云端目录…'))
     # Folders, so that empty ones and their removal carry over too.
@@ -1111,6 +1155,8 @@ def _sync(root, drive, skip, progress, only, thorough):
     state['last'] = time.time()
     _save(state_path, state)
     report(1.0, '')
+    if ambiguous:
+        raise DriveError(tr('“%s”的删除记录不完整，已暂停此文稿同步并保留两端版本。') % ambiguous[0])
     if unmended:
         raise DriveError(tr('“%s”缺少它的 PDF 或图片，暂时无法补全：%s') % unmended[0])
     return summary

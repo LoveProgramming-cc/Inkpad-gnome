@@ -36,6 +36,8 @@ def tr(text):
 
 
 EN = {
+    '删除记录不完整；保留了本机修改，请另存副本。': 'Deletion history is incomplete. Save a separate copy to keep local edits.',
+    '“%s”的删除记录不完整，已暂停此文稿同步并保留两端版本。': 'Sync paused for “%s” because its deletion history is incomplete. Both versions have been kept.',
     '显示滚动条': 'Show scrollbars',
     '只能用鼠标拖动滑块；点击滑块以外的地方不会跳转，手指和笔不会碰到它': 'Only the mouse can drag the handle; clicking beside it does nothing, and fingers and the pen pass through',
     '最大放大倍数': 'Maximum zoom',
